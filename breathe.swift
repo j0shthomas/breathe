@@ -75,6 +75,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             menu.addItem(item)
         }
         if !reminders.isEmpty { menu.addItem(.separator()) }
+        // Resets every countdown to its full interval — handy when you sit back down
+        menu.addItem(NSMenuItem(title: "Reset Timers", action: #selector(resetTimers), keyEquivalent: "r"))
         menu.addItem(NSMenuItem(title: "Preferences…", action: #selector(showPreferences), keyEquivalent: ","))
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Quit", action: #selector(quit), keyEquivalent: "q"))
@@ -174,6 +176,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         startTimers()
         rebuildMenu()
     }
+
+    @objc func resetTimers() { startTimers() }
 
     @objc func showPreferences() {
         if prefsController == nil {
