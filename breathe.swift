@@ -43,14 +43,123 @@ func saveReminders(_ reminders: [Reminder]) {
     }
 }
 
+// MARK: - Anti-habituation
+//
+// The brain habituates to a *predictable* stimulus, so a fixed-interval overlay in a
+// fixed corner in a fixed colour stops reaching attention after a few dozen firings.
+// Two defences: vary every dimension so there is no stable pattern to learn, and make
+// ignoring one cost something (it escalates until acknowledged instead of auto-hiding).
+
+private let kIntervalJitter   = 0.4                 // ±40% on the configured interval
+private let kHueJitter        = 25.0                // degrees of hue rotation either side
+private let kSizeRange        = 110.0...170.0       // opening diameter
+private let kStage1Growth: CGFloat = 1.6            // multiplier when it starts escalating
+private let kStage2Size: CGFloat   = 340            // diameter once centred
+private let kStage2Delay      = 10.0                // seconds at stage 1 before the screen dims
+private let kMaxHold          = 120.0               // give up — you're probably away from the desk
+// The breath is the one thing that must NOT vary: it's the rhythm you entrain to, and
+// transform.scale is proportional, so a fixed scale range makes a big circle's edge
+// travel further in the same 4s and read as faster. Fix the travel, derive the scale.
+private let kBreathTravel: CGFloat = 28             // px the radius moves, at any diameter
+
+private enum Corner: CaseIterable {
+    case topLeft, topRight, bottomLeft, bottomRight
+
+    func origin(in frame: NSRect, size: CGFloat, inset: CGFloat = 20) -> NSPoint {
+        switch self {
+        case .topLeft:     return NSPoint(x: frame.minX + inset,        y: frame.maxY - size - inset)
+        case .topRight:    return NSPoint(x: frame.maxX - size - inset, y: frame.maxY - size - inset)
+        case .bottomLeft:  return NSPoint(x: frame.minX + inset,        y: frame.minY + inset)
+        case .bottomRight: return NSPoint(x: frame.maxX - size - inset, y: frame.minY + inset)
+        }
+    }
+}
+
+extension NSColor {
+    /// Rotates the hue a random amount so no two firings are quite the same colour.
+    func jitteredHue(by degrees: Double) -> NSColor {
+        guard let c = usingColorSpace(.deviceRGB) else { return self }
+        var h = c.hueComponent + CGFloat(Double.random(in: -degrees...degrees) / 360)
+        h = h.truncatingRemainder(dividingBy: 1)
+        if h < 0 { h += 1 }
+        return NSColor(hue: h, saturation: c.saturationComponent,
+                       brightness: c.brightnessComponent, alpha: c.alphaComponent)
+    }
+}
+
+/// The breathing circle. Clickable, with a round hit area and self-relayout so the
+/// escalation stages can just resize the window.
+final class CircleView: NSView {
+    var onClick: (() -> Void)?
+    private let titleLabel = NSTextField(labelWithString: "")
+    private let hintLabel  = NSTextField(labelWithString: "click to dismiss")
+
+    init(title: String, color: NSColor) {
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.backgroundColor = color.cgColor
+
+        titleLabel.stringValue = title
+        titleLabel.textColor = NSColor(white: 1, alpha: 0.9)
+        titleLabel.alignment = .center
+
+        hintLabel.textColor = NSColor(white: 1, alpha: 0.6)
+        hintLabel.alignment = .center
+        hintLabel.isHidden = true
+
+        addSubview(titleLabel)
+        addSubview(hintLabel)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func showHint() {
+        hintLabel.isHidden = false
+        needsLayout = true
+    }
+
+    override func layout() {
+        super.layout()
+        layer?.cornerRadius = bounds.width / 2
+
+        // Scale type with the circle so escalated stages don't look like a blown-up badge
+        let scale = min(max(bounds.width / 130, 1), 2)
+        titleLabel.font = .systemFont(ofSize: 15 * scale, weight: .light)
+        hintLabel.font  = .systemFont(ofSize: 11 * scale, weight: .light)
+
+        let titleH = titleLabel.intrinsicContentSize.height
+        let hintH  = hintLabel.intrinsicContentSize.height
+        let gap: CGFloat = 4
+        let block = titleH + (hintLabel.isHidden ? 0 : hintH + gap)
+
+        var y = bounds.midY + block / 2 - titleH
+        titleLabel.frame = NSRect(x: 0, y: y, width: bounds.width, height: titleH)
+        if !hintLabel.isHidden {
+            y -= hintH + gap
+            hintLabel.frame = NSRect(x: 0, y: y, width: bounds.width, height: hintH)
+        }
+    }
+
+    // Clicks inside the window's square corners but outside the circle fall through
+    // to the app underneath, so the overlay never creates a dead zone.
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let p = convert(point, from: superview)
+        return hypot(p.x - bounds.midX, p.y - bounds.midY) <= bounds.width / 2 ? self : nil
+    }
+
+    override func mouseDown(with event: NSEvent) { onClick?() }
+}
+
 // MARK: - AppDelegate
 
 class AppDelegate: NSObject, NSApplicationDelegate {
     var statusItem: NSStatusItem?
-    var overlayWindows: [NSWindow] = []
-    var dismissTimer: Timer?
+    var overlayPanels: [NSPanel] = []
+    var dimWindows: [NSWindow] = []
+    var stageTimers: [Timer] = []
     var reminderTimers: [UUID: Timer] = [:]
     var reminders: [Reminder] = []
+    var currentReminder: Reminder?
     var prefsController: PreferencesController?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -86,88 +195,176 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     func startTimers() {
         reminderTimers.values.forEach { $0.invalidate() }
         reminderTimers = [:]
-        for reminder in reminders {
-            let id = reminder.id
-            // .common mode fires in all run loop modes, including while menus/panels are active
-            let timer = Timer(timeInterval: reminder.intervalMinutes * 60, repeats: true) { [weak self] _ in
-                guard let self, let r = self.reminders.first(where: { $0.id == id }) else { return }
-                self.showOverlay(for: r)
-            }
-            RunLoop.main.add(timer, forMode: .common)
-            reminderTimers[id] = timer
+        reminders.forEach { scheduleNext(for: $0.id) }
+    }
+
+    /// One-shot timer that reschedules itself with a fresh random delay each time, so the
+    /// firings never land on a grid you can learn to anticipate.
+    func scheduleNext(for id: UUID) {
+        guard let reminder = reminders.first(where: { $0.id == id }) else { return }
+        let base = reminder.intervalMinutes * 60
+        let delay = base * Double.random(in: (1 - kIntervalJitter)...(1 + kIntervalJitter))
+
+        // .common mode fires in all run loop modes, including while menus/panels are active
+        let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
+            guard let self, let r = self.reminders.first(where: { $0.id == id }) else { return }
+            self.showOverlay(for: r)
+            self.scheduleNext(for: id)
         }
+        RunLoop.main.add(timer, forMode: .common)
+        reminderTimers[id] = timer
     }
 
     @objc func testReminder(_ sender: NSMenuItem) {
         guard let idStr = sender.representedObject as? String,
               let id = UUID(uuidString: idStr),
               let reminder = reminders.first(where: { $0.id == id }) else { return }
-        showOverlay(for: reminder)
+        showOverlay(for: reminder, force: true)
     }
 
-    func showOverlay(for reminder: Reminder) {
-        overlayWindows.forEach { $0.orderOut(nil) }
-        overlayWindows = []
-        dismissTimer?.invalidate()
+    func showOverlay(for reminder: Reminder, force: Bool = false) {
+        // An unacknowledged overlay already stands — let it keep escalating rather than
+        // resetting it, otherwise the next firing quietly makes ignoring one free again.
+        guard force || overlayPanels.isEmpty else { return }
+        dismissOverlay()
 
-        let inhale = reminder.inhaleSecs
-        let exhale = reminder.exhaleSecs
-        let cycles = reminder.cycles
-        let totalCycle = inhale + exhale
+        let size = CGFloat(Double.random(in: kSizeRange))
+        let corner = Corner.allCases.randomElement() ?? .topRight
+        let color = reminder.nsColor.jitteredHue(by: kHueJitter)
+        currentReminder = reminder
 
         for screen in NSScreen.screens {
-            let size: CGFloat = 130
-            let x = screen.visibleFrame.maxX - size - 20
-            let y = screen.visibleFrame.maxY - size - 20
-
-            let win = NSWindow(
-                contentRect: NSRect(x: x, y: y, width: size, height: size),
-                styleMask: .borderless,
-                backing: .buffered,
-                defer: false
-            )
-            win.level = .screenSaver
-            win.backgroundColor = .clear
-            win.isOpaque = false
-            win.sharingType = .none
-            win.ignoresMouseEvents = true
-            win.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
-
-            let circle = NSView(frame: NSRect(origin: .zero, size: NSSize(width: size, height: size)))
-            circle.wantsLayer = true
-            circle.layer?.backgroundColor = reminder.nsColor.cgColor
-            circle.layer?.cornerRadius = size / 2
-
-            let label = NSTextField(labelWithString: reminder.name)
-            label.font = NSFont.systemFont(ofSize: 15, weight: .light)
-            label.textColor = NSColor(white: 1.0, alpha: 0.9)
-            label.alignment = .center
-            label.frame = NSRect(x: 0, y: size / 2 - 12, width: size, height: 24)
-            circle.addSubview(label)
-
-            win.contentView = circle
-            win.orderFrontRegardless()
-            overlayWindows.append(win)
-
-            let anim = CAKeyframeAnimation(keyPath: "transform.scale")
-            anim.values = [0.55, 1.0, 0.55]
-            anim.keyTimes = [0, NSNumber(value: inhale / totalCycle), 1]
-            anim.timingFunctions = [
-                CAMediaTimingFunction(name: .easeIn),
-                CAMediaTimingFunction(name: .easeOut),
-            ]
-            anim.duration = totalCycle
-            anim.repeatCount = Float(cycles)
-            anim.fillMode = .forwards
-            anim.isRemovedOnCompletion = false
-            circle.layer?.add(anim, forKey: "pulse")
+            let frame = NSRect(origin: corner.origin(in: screen.visibleFrame, size: size),
+                               size: NSSize(width: size, height: size))
+            let panel = makeOverlayPanel(frame: frame)
+            let circle = CircleView(title: reminder.name, color: color)
+            circle.onClick = { [weak self] in self?.dismissOverlay() }
+            panel.contentView = circle
+            panel.orderFrontRegardless()
+            pulse(circle, reminder: reminder, diameter: size)
+            overlayPanels.append(panel)
         }
 
-        let dt = Timer(timeInterval: totalCycle * Double(cycles), repeats: false) { [weak self] _ in
-            self?.overlayWindows.forEach { $0.orderOut(nil) }
+        // You've had the full guided breath and still not acknowledged it — start escalating
+        let guided = (reminder.inhaleSecs + reminder.exhaleSecs) * Double(reminder.cycles)
+        scheduleStage(after: guided) { [weak self] in self?.escalate() }
+    }
+
+    /// Non-activating so a click acknowledges the reminder without pulling focus out of
+    /// whatever you're typing in.
+    private func makeOverlayPanel(frame: NSRect) -> NSPanel {
+        let panel = NSPanel(contentRect: frame,
+                            styleMask: [.borderless, .nonactivatingPanel],
+                            backing: .buffered,
+                            defer: false)
+        panel.level = .screenSaver
+        panel.backgroundColor = .clear
+        panel.isOpaque = false
+        panel.hasShadow = false
+        panel.sharingType = .none
+        panel.isFloatingPanel = true
+        panel.hidesOnDeactivate = false
+        panel.becomesKeyOnlyIfNeeded = true
+        panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
+        return panel
+    }
+
+    private func pulse(_ view: NSView, reminder: Reminder, diameter: CGFloat) {
+        let total = reminder.inhaleSecs + reminder.exhaleSecs
+        let radius = diameter / 2
+        let minScale = max(0.3, (radius - kBreathTravel) / radius)
+
+        let anim = CAKeyframeAnimation(keyPath: "transform.scale")
+        anim.values = [minScale, 1.0, minScale]
+        anim.keyTimes = [0, NSNumber(value: reminder.inhaleSecs / total), 1]
+        anim.timingFunctions = [
+            CAMediaTimingFunction(name: .easeIn),
+            CAMediaTimingFunction(name: .easeOut),
+        ]
+        anim.duration = total
+        // Loops until acknowledged — a frozen blob is exactly what the eye learns to skip
+        anim.repeatCount = .greatestFiniteMagnitude
+        view.layer?.add(anim, forKey: "pulse")
+    }
+
+    // MARK: Escalation
+
+    /// Stage 1: drop every screen but the one you're looking at, then grow and drift inward.
+    private func escalate() {
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) })
+                        ?? NSScreen.main,
+              let panel = overlayPanels.first(where: { $0.screen == screen }) ?? overlayPanels.first
+        else { return }
+
+        overlayPanels.filter { $0 != panel }.forEach { $0.orderOut(nil) }
+        overlayPanels = [panel]
+
+        (panel.contentView as? CircleView)?.showHint()
+        move(panel, to: panel.frame.width * kStage1Growth, on: screen, fraction: 0.45)
+
+        scheduleStage(after: kStage2Delay) { [weak self] in self?.dimScreen(panel, on: screen) }
+    }
+
+    /// Stage 2: centred, large, and the rest of the screen dims. Holds until acknowledged.
+    private func dimScreen(_ panel: NSPanel, on screen: NSScreen) {
+        let dim = NSWindow(contentRect: screen.frame, styleMask: .borderless,
+                           backing: .buffered, defer: false)
+        dim.level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue - 1)
+        dim.backgroundColor = .black
+        dim.isOpaque = false
+        dim.alphaValue = 0
+        dim.hasShadow = false
+        dim.sharingType = .none
+        dim.ignoresMouseEvents = true   // never block the app underneath; only the circle takes clicks
+        dim.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
+        dim.orderFrontRegardless()
+        dimWindows.append(dim)
+
+        panel.orderFrontRegardless()    // keep the circle above the dim
+        move(panel, to: kStage2Size, on: screen, fraction: 1)
+
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 1.2
+            dim.animator().alphaValue = 0.35
         }
-        RunLoop.main.add(dt, forMode: .common)
-        dismissTimer = dt
+
+        scheduleStage(after: kMaxHold) { [weak self] in self?.dismissOverlay() }
+    }
+
+    /// Resizes to `size` while drifting `fraction` of the way to the screen centre.
+    private func move(_ panel: NSPanel, to size: CGFloat, on screen: NSScreen, fraction: CGFloat) {
+        let from = NSPoint(x: panel.frame.midX - size / 2, y: panel.frame.midY - size / 2)
+        let to   = NSPoint(x: screen.frame.midX - size / 2, y: screen.frame.midY - size / 2)
+        let origin = NSPoint(x: from.x + (to.x - from.x) * fraction,
+                             y: from.y + (to.y - from.y) * fraction)
+
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.8
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            panel.animator().setFrame(NSRect(origin: origin, size: NSSize(width: size, height: size)),
+                                      display: true)
+        }
+
+        // Bigger window, same breath: recompute the scale for the new diameter, or the
+        // escalated circle would appear to breathe ~3x faster.
+        if let circle = panel.contentView as? CircleView, let r = currentReminder {
+            pulse(circle, reminder: r, diameter: size)
+        }
+    }
+
+    private func scheduleStage(after delay: TimeInterval, _ body: @escaping () -> Void) {
+        let timer = Timer(timeInterval: delay, repeats: false) { _ in body() }
+        RunLoop.main.add(timer, forMode: .common)
+        stageTimers.append(timer)
+    }
+
+    func dismissOverlay() {
+        stageTimers.forEach { $0.invalidate() }
+        stageTimers = []
+        overlayPanels.forEach { $0.orderOut(nil) }
+        overlayPanels = []
+        dimWindows.forEach { $0.orderOut(nil) }
+        dimWindows = []
     }
 
     func remindersDidUpdate(_ updated: [Reminder]) {
@@ -177,7 +374,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         rebuildMenu()
     }
 
-    @objc func resetTimers() { startTimers() }
+    @objc func resetTimers() {
+        dismissOverlay()
+        startTimers()
+    }
 
     @objc func showPreferences() {
         if prefsController == nil {
@@ -196,6 +396,7 @@ class PreferencesController: NSWindowController, NSTableViewDataSource, NSTableV
     weak var appDelegate: AppDelegate?
     var tableView: NSTableView!
     var reminders: [Reminder] = []
+    var currentReminder: Reminder?
 
     init(appDelegate: AppDelegate) {
         let win = NSPanel(
